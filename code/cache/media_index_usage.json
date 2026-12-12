@@ -1,0 +1,7 @@
+{
+  "calls": 88,
+  "input_tokens": 654257,
+  "output_tokens": 35772,
+  "model": "gemini-3.1-flash-lite",
+  "cost_usd": 0.105458
+}
