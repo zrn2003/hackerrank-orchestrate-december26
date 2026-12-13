@@ -177,7 +177,7 @@ def run_evaluation(
         if judgeable:
             batch_size = 5
             batches = [judgeable[i : i + batch_size] for i in range(0, len(judgeable), batch_size)]
-            with ThreadPoolExecutor(max_workers=2) as pool:
+            with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
                 futs = [pool.submit(judge_batch_qualitative, b, media_index, client) for b in batches]
                 for fut in tqdm(as_completed(futs), total=len(futs), desc="Running LLM judge"):
                     by_cid, ju = fut.result()

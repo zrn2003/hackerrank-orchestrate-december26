@@ -3,27 +3,20 @@
 from __future__ import annotations
 
 import json
-import time
 from typing import Any
-
-from openai import OpenAI
 
 from config import (
     AGENT_FALLBACK_MODELS,
     JUDGE_MODEL,
-    LLM_API_KEY,
-    LLM_BASE_URL,
     LLM_PROVIDER,
     estimate_cost_usd,
     extract_usage_tokens,
 )
+from llm_client import KeyModelRotator, get_rotator
 
 
-def _make_client() -> OpenAI:
-    kwargs: dict[str, Any] = {"api_key": LLM_API_KEY}
-    if LLM_BASE_URL:
-        kwargs["base_url"] = LLM_BASE_URL
-    return OpenAI(**kwargs)
+def _make_client() -> KeyModelRotator:
+    return get_rotator()
 
 
 def _build_case_audit_payload(
@@ -52,6 +45,7 @@ def _build_case_audit_payload(
             "ad_variant_id": m["ad_variant_id"],
             "scope_id": m["scope"]["scope_id"],
             "eligible": m["eligible"],
+            "effective_max_spend_usd": m["effective_max_spend_usd"],
             "delivery_ids": m["delivery_ids"],
             "spend_usd": m["spend_usd"],
             "qualifying_outcomes": m["qualifying_outcomes"],
@@ -102,7 +96,7 @@ def _extract_json(text: str) -> dict[str, Any]:
 def judge_batch_qualitative(
     items: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]],
     media_index: dict[str, Any],
-    client: OpenAI | None = None,
+    client: KeyModelRotator | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     """Evaluate a batch of (req, plan, bundle) items in one LLM-as-judge call."""
     client = client or _make_client()
@@ -113,8 +107,9 @@ def judge_batch_qualitative(
         "For EACH case in `cases` below, verify:\n"
         "1. Does `rationale` directly answer every requirement in `question`?\n"
         "2. Are any creative timestamps, visual details, copy lines, or peer insights grounded in `ads_and_media` / `video_segments_available`?\n"
-        "3. Do A/B findings properly report both arms and distinguish isolated changes from confounded changes?\n"
-        "4. Do proposed tests isolate one variable while holding others fixed?\n\n"
+        "3. Do A/B findings properly report both arms and distinguish isolated changes from confounded changes? (Note: an `analyzed` historical test that changed 2 variables is valid if the agent accurately reports it as confounded and does NOT falsely credit a single element.)\n"
+        "4. Do `allocations_json` respect `eligible == 1` and `effective_max_spend_usd > 0`? (Scopes with `effective_max_spend_usd == 0` cannot be funded.)\n"
+        "5. Do proposed tests isolate one variable while holding others fixed?\n\n"
         "Return STRICT JSON with key `results`, a list of objects (one per case_id in input order) with:\n"
         "- case_id: string\n"
         "- verdict: 'PASS' | 'WARN' | 'FAIL'\n"
@@ -123,38 +118,13 @@ def judge_batch_qualitative(
         f"cases:\n{json.dumps(payloads, ensure_ascii=False)}"
     )
 
-    models = [JUDGE_MODEL] + [m for m in AGENT_FALLBACK_MODELS if m != JUDGE_MODEL]
-    last_exc: Exception | None = None
-    resp = None
-    used_model = JUDGE_MODEL
-    for mod in models:
-        for attempt in range(4):
-            try:
-                resp = client.chat.completions.create(
-                    model=mod,
-                    response_format={"type": "json_object"},
-                    messages=[{"role": "user", "content": prompt}],
-                    temperature=0.0,
-                )
-                # Validate JSON right here so malformed responses retry/fallback cleanly
-                _ = _extract_json(resp.choices[0].message.content or "{}")
-                used_model = mod
-                break
-            except Exception as exc:
-                last_exc = exc
-                resp = None
-                msg = str(exc).lower()
-                if "429" in msg and ("perday" in msg or "free_tier_requests" in msg):
-                    break
-                if "429" in msg and ("input_token_count" in msg or "perminute" in msg):
-                    time.sleep(25.0)
-                else:
-                    time.sleep(min(20.0, 2.0 ** attempt))
-        if resp is not None:
-            break
-    if resp is None:
-        raise RuntimeError(f"Judge batch failed across {models}: {last_exc}")
-
+    resp, used_model = client.chat_completion(
+        preferred_model=JUDGE_MODEL,
+        fallback_models=AGENT_FALLBACK_MODELS,
+        response_format={"type": "json_object"},
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.0,
+    )
     raw = _extract_json(resp.choices[0].message.content or "{}")
     entries = raw if isinstance(raw, list) else raw.get("results", [])
     by_cid: dict[str, dict[str, Any]] = {}

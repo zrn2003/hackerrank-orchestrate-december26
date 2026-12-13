@@ -161,10 +161,11 @@ class CaseToolSession:
         custom_unit_values: dict[str, float] | None = None,
         incentive_cost_usd: float | None = None,
         blocks: list[dict[str, Any]] | None = None,
+        fixed_options: list[dict[str, Any]] | None = None,
         worst_case_checks: list[dict[str, Any]] | None = None,
         proposed_test: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Deterministic budget allocator, discrete block evaluator, cohort worst-case check, and test feasibility calculator."""
+        """Deterministic budget allocator, discrete block evaluator, fixed bundle selector, cohort worst-case check, and test feasibility calculator."""
         self.retrieved_tools.append(f"solve_and_check_allocation:{mode}")
         req = self.req
         budget = float(req["budget_usd"])
@@ -174,7 +175,56 @@ class CaseToolSession:
 
         out: dict[str, Any] = {"mode": mode, "budget_usd": budget}
 
-        if mode == "discrete_blocks" and blocks:
+        if mode == "fixed_options" and fixed_options:
+            scope_map = {s["scope_id"]: s for s in self.bundle["scopes"]}
+            evaluated = []
+            for opt in fixed_options:
+                legs = opt.get("legs", [])
+                tot_cost = sum(float(l["allocation_usd"]) for l in legs)
+                tot_out = int(opt.get("projected_outcomes", 0))
+                sec_num = float(opt.get("secondary_numerator", 0))
+                sec_den = float(opt.get("secondary_denominator", 0))
+                comb_rate = round(100.0 * sec_num / sec_den, 2) if sec_den > 0 else None
+                per_mkt_limit = opt.get("per_market_limit_pct")
+                ok = tot_cost <= budget + 1e-6 and comb_rate is not None and (
+                    comb_rate <= sec_lim if sec_op == "<=" else comb_rate >= sec_lim
+                )
+                for l in legs:
+                    sc = scope_map.get(l["scope_id"], {})
+                    if sc.get("eligible") != 1:
+                        ok = False
+                    if sc.get("max_spend_usd") is not None and float(l["allocation_usd"]) > float(sc["max_spend_usd"]) + 1e-6:
+                        ok = False
+                    if per_mkt_limit is not None and l.get("secondary_denominator"):
+                        lr = 100.0 * float(l.get("secondary_numerator", 0)) / float(l["secondary_denominator"])
+                        if (lr > float(per_mkt_limit) + 1e-6) if sec_op == "<=" else (lr < float(per_mkt_limit) - 1e-6):
+                            ok = False
+                evaluated.append({
+                    "name": opt.get("name", "option"),
+                    "total_cost_usd": tot_cost,
+                    "projected_outcomes": tot_out,
+                    "combined_secondary_pct": comb_rate,
+                    "eligible": ok,
+                    "legs": legs,
+                })
+            valid = [e for e in evaluated if e["eligible"]]
+            allocs = []
+            if valid:
+                best = max(valid, key=lambda x: (x["projected_outcomes"], -x["total_cost_usd"]))
+                allocs = [
+                    {
+                        "ad_variant_id": l["ad_variant_id"],
+                        "scope": {"scope_id": l["scope_id"]},
+                        "allocation_usd": round(float(l["allocation_usd"]), 2),
+                    }
+                    for l in best["legs"]
+                ]
+            spent = round(sum(a["allocation_usd"] for a in allocs), 2)
+            out["evaluated_options"] = evaluated
+            out["allocations_json"] = allocs
+            out["unallocated_budget_usd"] = round(budget - spent, 2)
+
+        elif mode == "discrete_blocks" and blocks:
             # Evaluate all-or-nothing block quotes
             evaluated_blocks = []
             for blk in blocks:
@@ -451,10 +501,38 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "mode": {"type": "string", "enum": ["standard", "discrete_blocks"]},
+                    "mode": {"type": "string", "enum": ["standard", "discrete_blocks", "fixed_options"]},
                     "min_confirmed_outcomes": {"type": "integer"},
                     "custom_unit_values": {"type": "object", "additionalProperties": {"type": "number"}},
                     "incentive_cost_usd": {"type": "number"},
+                    "fixed_options": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "projected_outcomes": {"type": "integer"},
+                                "secondary_numerator": {"type": "number"},
+                                "secondary_denominator": {"type": "number"},
+                                "per_market_limit_pct": {"type": "number"},
+                                "legs": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "ad_variant_id": {"type": "string"},
+                                            "scope_id": {"type": "string"},
+                                            "allocation_usd": {"type": "number"},
+                                            "secondary_numerator": {"type": "number"},
+                                            "secondary_denominator": {"type": "number"},
+                                        },
+                                        "required": ["ad_variant_id", "scope_id", "allocation_usd"],
+                                    },
+                                },
+                            },
+                            "required": ["legs", "projected_outcomes", "secondary_numerator", "secondary_denominator"],
+                        },
+                    },
                     "blocks": {
                         "type": "array",
                         "items": {

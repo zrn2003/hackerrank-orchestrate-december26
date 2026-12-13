@@ -13,8 +13,9 @@ This directory contains an agentic campaign-planning solution and two-tier evalu
    - Indexes all 88 creative assets (`60 .jpg`, `28 .mp4`) once using PyAV keyframe extraction, `faster-whisper` audio transcription, and VLM structured scene/copy/timestamp analysis aligned to `video_segment_metrics`.
 3. **Tools & Deterministic Solver (`tools.py`):**
    - Exposes `get_case_context`, `get_performance_evidence`, `get_ab_tests`, `get_creatives_and_segments`, `get_delivery_detail`, and `solve_and_check_allocation` (handling standard multi-ad-per-scope greedy optimization, discrete all-or-nothing block projections, custom net-value unit economics, worst-case unresolved-cohort bounds, and A/B test budget/deadline feasibility).
-4. **LLM Agent & Self-Repair Loop (`agent.py` + `verifier.py`):**
+4. **LLM Agent, Key/Model Rotation & Self-Repair Loop (`agent.py` + `llm_client.py` + `verifier.py`):**
    - Pre-retrieves cutoff-enforced context/evidence, executes tool calls as needed, synthesizes structured JSON plans, and validates every output against `verifier.py` (schema, SQLite count agreement, scope/ad caps, eligibility, secondary limits, `source_id` existence, and budget reconciliation) with up to `MAX_REPAIR_TURNS` automated self-repair turns.
+   - `llm_client.py` (`KeyModelRotator`) provides thread-safe rotation across multiple API keys (`GEMINI_API_KEYS` or `LLM_API_KEY`) and fallback models (`AGENT_FALLBACK_MODELS`).
    - Records complete per-case traces in `traces/<case_id>.json`.
 
 ## How Comparison Results Are Used
@@ -38,7 +39,7 @@ Outputs are written to `evaluation/evaluation.md` (one `PASS`/`WARN`/`FAIL` verd
   ```bash
   pip install -r code/requirements.txt
   ```
-- Create `.env` at the repository root (see `code/.env.example`) with your API key (`GEMINI_API_KEY` or `OPENAI_API_KEY`) and model settings.
+- Create `.env` at the repository root (see `code/.env.example`) with your API key (`GEMINI_API_KEY` / `GEMINI_API_KEYS` or `OPENAI_API_KEY`) and model settings.
 
 ### Reproduce `output.csv`, Traces, and Evaluation Reports
 Run from the repository root:

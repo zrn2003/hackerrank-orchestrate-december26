@@ -27,6 +27,10 @@ LLM_PROVIDER = os.getenv("LLM_PROVIDER", "openai")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 LLM_API_KEY = os.getenv("LLM_API_KEY") or OPENAI_API_KEY or GEMINI_API_KEY
+_raw_keys = os.getenv("GEMINI_API_KEYS") or os.getenv("LLM_API_KEYS") or ""
+LLM_API_KEYS: list[str] = [k.strip() for k in _raw_keys.split(",") if k.strip()] or (
+    [LLM_API_KEY] if LLM_API_KEY else []
+)
 LLM_BASE_URL = os.getenv("LLM_BASE_URL") or (
     "https://generativelanguage.googleapis.com/v1beta/openai/"
     if (LLM_PROVIDER.lower() == "gemini" or (not OPENAI_API_KEY and GEMINI_API_KEY))

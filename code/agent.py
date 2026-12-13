@@ -4,16 +4,11 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from typing import Any
-
-from openai import OpenAI
 
 from config import (
     AGENT_FALLBACK_MODELS,
     AGENT_MODEL,
-    LLM_API_KEY,
-    LLM_BASE_URL,
     LLM_PROVIDER,
     MAX_REPAIR_TURNS,
     TRACES_DIR,
@@ -21,6 +16,7 @@ from config import (
     extract_usage_tokens,
 )
 from data.db import DatasetStore
+from llm_client import KeyModelRotator, get_rotator
 from tools import TOOL_SCHEMAS, CaseToolSession
 from verifier import verify_case_plan
 
@@ -37,19 +33,21 @@ Your job is to inspect a client campaign request and all database/creative evide
 2. **Eligibility, Caps, Allocations & Budget Reconciliation:**
    - Only fund scopes with `eligible == 1` and `ad_source == "campaign"` ads.
    - **NEVER substitute historical `spend_usd` for `effective_max_spend_usd`**, **NEVER include `$0` entries in `allocations_json`**, and **NEVER invent extra keys in allocation objects**.
-   - **TRUST `baseline_solver`'s exact `allocations_json` and `unallocated_budget_usd`** unless `question` explicitly requires custom rules (discrete all-or-nothing blocks, minimum confirmed outcomes, custom per-unit contributions/incentives, or unresolved-cohort worst-case eligibility bounds) — in which case you MUST call `solve_and_check_allocation` with those exact parameters and copy its returned `allocations_json` and `unallocated_budget_usd`.
+   - **TRUST `baseline_solver`'s exact `allocations_json` and `unallocated_budget_usd`** unless `question` explicitly requires custom rules (discrete all-or-nothing blocks, fixed non-proratable standalone/bundle booking options, minimum confirmed outcomes, custom per-unit contributions/incentives, or unresolved-cohort worst-case eligibility bounds) — in which case you MUST call `solve_and_check_allocation` or evaluate the fixed standalone/bundle options directly.
+   - **FIXED STANDALONE / BUNDLE OPTIONS:** If `question` lists fixed non-proratable standalone and multi-market bundle booking options with explicit projected outcome and secondary counts (plus combined and per-market secondary limits), call `solve_and_check_allocation(mode="fixed_options", fixed_options=[...])` passing EVERY standalone and bundle option (note: bundles overlap standalones, so evaluate each option separately!), then copy its returned `allocations_json` and `unallocated_budget_usd` verbatim so `allocations_json` matches your `rationale`.
    - Analytical stress-test / sensitivity questions (e.g., *"stress-test its rate by counting one additional return"*, *"test whether a second substitution inside the same reviewed sample would still meet the limit"*, *"work out the largest number of late orders it could tolerate"*) ask you to compute and report the hypothetical impact in `rationale` — do **NOT** disqualify a currently passing placement today unless the question explicitly requires the worst-case bound to pass *before* spending today.
    - `sum(allocations_json[*].allocation_usd) + unallocated_budget_usd` MUST equal `budget_usd`.
    - `unallocated_budget_usd` is computed from rollout allocations ONLY (never subtract proposed future test costs from `unallocated_budget_usd`).
 
 3. **Objectives & Prompt-Specific Rules:**
-   - `cost_per_outcome`: minimize `spend_usd / qualifying_outcomes`.
+   - `cost_per_outcome`: minimize `spend_usd / qualifying_outcomes`. Never fund a higher-cost ad when a lower-cost eligible passing ad exists in the same scope!
    - `max_confirmed_outcomes`: maximize confirmed outcomes (or projected whole outcomes `floor(quoted / hist_spend * hist_outcomes)` for all-or-nothing discrete blocks).
    - `net_value`: maximize `outcomes * (outcome_value_usd - incentive_cost_usd) - spend_usd`, respecting signed per-unit terms and effective dates stated in the prompt. Leave unallocated if no option has positive net value.
    - Honor any prompt-specific sensitivity or tolerance calculation (e.g., max tolerable late orders, +1 failure/return stress test) in `rationale`.
 
 4. **Comparisons (`comparisons_json`):**
    - For completed tests (`status: "analyzed"`), use the exact `comparison_id` and `arm_id`s, state `varied` and `held_fixed` as lists of strings, and report both arms' metrics, pooled results when an arm spans multiple deliveries, and whether the change was isolated or confounded.
+   - **CRITICAL CONFOUNDING RULE:** If a completed A/B test changed MORE THAN ONE element simultaneously (e.g., BOTH opening line AND CTA, or flavor AND cup count), NEVER credit a single creative element for the lift! Explicitly state in `finding` and `rationale` that the variables are confounded, so the result supports only the full tested variant as a package, and propose a controlled single-variable test if asked.
    - Whenever `question` asks to propose, sketch, or recommend a follow-up test (even if `budget_usd == 0`), include a `status: "proposed"` entry with `comparison_id: null`, short arm names, ONE isolated variable in `varied`, `held_fixed`, and a clear `decision_rule` referencing the primary metric and secondary limit.
    - **CRITICAL:** Only include `estimated_cost_usd`, `available_for_test_usd`, and `fits_budget` when `question` explicitly provides dollar prices/costs/fees for the proposed test. When included, `available_for_test_usd` MUST equal `unallocated_budget_usd` (NEVER use the campaign brief's total testing allowance!). Include `fits_deadline` **ONLY** when `question` explicitly states a test-result deadline or delivery + reporting duration; omit `fits_deadline` completely otherwise.
 
@@ -75,36 +73,12 @@ Return ONLY a JSON object (no markdown fences) with these exact 7 top-level keys
 """
 
 
-def _make_client() -> OpenAI:
-    if not LLM_API_KEY:
-        raise RuntimeError(
-            "No LLM_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY found. Configure root .env first."
-        )
-    kwargs: dict[str, Any] = {"api_key": LLM_API_KEY}
-    if LLM_BASE_URL:
-        kwargs["base_url"] = LLM_BASE_URL
-    return OpenAI(**kwargs)
+def _make_client() -> KeyModelRotator:
+    return get_rotator()
 
 
-def _chat_with_retry(client: OpenAI, preferred_model: str = AGENT_MODEL, **kwargs: Any) -> tuple[Any, str]:
-    models = [preferred_model] + [m for m in AGENT_FALLBACK_MODELS if m != preferred_model]
-    last_exc: Exception | None = None
-    for mod in models:
-        for attempt in range(4):
-            try:
-                return client.chat.completions.create(model=mod, timeout=45, **kwargs), mod
-            except Exception as exc:
-                last_exc = exc
-                if getattr(exc, "status_code", None) == 400:
-                    raise
-                msg = str(exc).lower()
-                if "429" in msg and ("perday" in msg or "free_tier_requests" in msg):
-                    break
-                if "429" in msg or "503" in msg:
-                    time.sleep(min(25.0, 5.0 * (attempt + 1)))
-                else:
-                    time.sleep(min(20.0, 2.0 ** attempt))
-    raise RuntimeError(f"LLM API failed across models {models}: {last_exc}") from last_exc
+def _chat_with_retry(rotator: KeyModelRotator, preferred_model: str = AGENT_MODEL, **kwargs: Any) -> tuple[Any, str]:
+    return rotator.chat_completion(preferred_model=preferred_model, fallback_models=AGENT_FALLBACK_MODELS, **kwargs)
 
 
 def _extract_json_object(text: str) -> dict[str, Any]:
@@ -125,7 +99,7 @@ def run_case_agent(
     store: DatasetStore,
     req: dict[str, Any],
     media_index: dict[str, Any],
-    client: OpenAI | None = None,
+    client: KeyModelRotator | None = None,
     save_trace: bool = True,
 ) -> dict[str, Any]:
     """Run the tool-calling agent + deterministic verifier/repair loop for one request."""
@@ -145,6 +119,7 @@ def run_case_agent(
     )
     has_custom_rules = (
         has_block_rules
+        or "prorated" in q_lower
         or "worst-case" in q_lower
         or "unresolved" in q_lower
         or (req["objective"] == "net_value" and req["outcome_value_usd"] is None)
@@ -179,7 +154,7 @@ def run_case_agent(
         "case_context": session.get_case_context(),
         "performance_evidence": perf_ev,
     }
-    if has_block_rules:
+    if has_block_rules and "prorated" not in q_lower:
         # Build discrete block list from active signed ad_limits (or full-budget prompt blocks)
         auto_blocks = []
         for m in session.bundle["ad_scope_metrics"]:
